@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: mohammed-elfeky-academy
+    runtime: docker
+    plan: free
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ACADEMY_AUTH_SECRET
+        generateValue: true
+      - key: WP_SYNC_SECRET
+        value: elfeky-wp-sync-2026
