@@ -124,9 +124,21 @@ export function Footer({ settings }: { settings: AcademyProfileSettings }) {
                 </li>
                 <li>
                   <Link href="/subscriptions" className="hover:text-[#14B8A6] transition">
-                    الباقات والاشتراكات
+                    العضوية المجانية والباقات
                   </Link>
                 </li>
+                {settings.wordpressConfig?.siteUrl && (
+                  <li>
+                    <a
+                      href={settings.wordpressConfig.siteUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="hover:text-[#14B8A6] transition"
+                    >
+                      موقع ووردبريس لنشر الدروس
+                    </a>
+                  </li>
+                )}
               </ul>
             </div>
 

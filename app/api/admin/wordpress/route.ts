@@ -2,30 +2,7 @@ import { NextResponse } from "next/server";
 import { getDb } from "@/lib/db";
 import { getAcademySettings, getCurrentUser } from "@/lib/session";
 import { hasRole } from "@/lib/auth";
-
-function stripHtml(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function extractVideoUrl(html: string): string {
-  const ytMatch = html.match(
-    /https?:\/\/(?:www\.)?(?:youtube\.com\/(?:embed\/|watch\?v=)|youtu\.be\/)([\w-]{6,})/i
-  );
-  if (ytMatch?.[1]) {
-    return `https://www.youtube.com/embed/${ytMatch[1]}`;
-  }
-  const mp4Match = html.match(/https?:\/\/[^\s"'<>]+\.(?:mp4|webm)/i);
-  if (mp4Match?.[0]) return mp4Match[0];
-  return "";
-}
+import { syncLessonsFromWordPress } from "@/lib/wp-sync";
 
 export async function GET() {
   const user = await getCurrentUser();
@@ -105,100 +82,19 @@ export async function POST(req: Request) {
 
   if (!siteUrl) {
     return NextResponse.json(
-      { error: "يرجى إدخال رابط موقع ووردبريس أولًا (مثل https://mysite.wordpress.com)" },
+      { error: "يرجى إدخال رابط موقع ووردبريس أولًا (مثل https://elfekyacademy.wordpress.com)" },
       { status: 400 }
     );
   }
 
-  // Support both free WordPress.com public API and self-hosted WP REST API
-  let apiUrl = "";
-  const wpComMatch = siteUrl.match(/^https?:\/\/([^/]+\.wordpress\.com)$/i);
-  if (wpComMatch && endpoint === "/wp-json/wp/v2/posts") {
-    apiUrl = `https://public-api.wordpress.com/wp/v2/sites/${wpComMatch[1]}/posts?per_page=30`;
-  } else {
-    const cleanEp = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-    apiUrl = `${siteUrl}${cleanEp}?per_page=30`;
-  }
-
   try {
-    const wpRes = await fetch(apiUrl, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!wpRes.ok) {
-      return NextResponse.json(
-        {
-          error: `تعذر الاتصال بواجهة ووردبريس (رمز ${wpRes.status}). تأكد من الرابط وتفعيل REST API.`,
-        },
-        { status: 502 }
-      );
-    }
-
-    const posts = (await wpRes.json()) as Array<{
-      id: number;
-      modified?: string;
-      title?: { rendered?: string };
-      content?: { rendered?: string };
-      excerpt?: { rendered?: string };
-      acf?: { video_url?: string; unit_id?: number; objectives?: string };
-    }>;
-
-    if (!Array.isArray(posts)) {
-      return NextResponse.json(
-        { error: "استجابة ووردبريس لم تُرجع قائمة مقالات أو دروس صالحة" },
-        { status: 422 }
-      );
-    }
-
     const db = getDb();
-    const fallbackUnit = db
-      .prepare("SELECT id FROM units ORDER BY id ASC LIMIT 1")
-      .get() as { id: number } | undefined;
-    const targetUnitId =
-      body.unitId ||
-      settings.wordpressConfig?.defaultUnitId ||
-      fallbackUnit?.id ||
-      1;
-
-    let imported = 0;
-    let updated = 0;
-
-    for (const post of posts) {
-      const title = stripHtml(post.title?.rendered || `درس من ووردبريس #${post.id}`);
-      const rawContent = post.content?.rendered || "";
-      const summary = stripHtml(post.excerpt?.rendered || rawContent).slice(0, 2000);
-      const videoUrl = post.acf?.video_url || extractVideoUrl(rawContent);
-      const unitId = Number(post.acf?.unit_id || targetUnitId);
-      const objectives = post.acf?.objectives
-        ? post.acf.objectives.split("\n").map((s) => s.trim()).filter(Boolean)
-        : ["درس منشور ومزامن تلقائيًا من ووردبريس"];
-
-      const existing = db
-        .prepare("SELECT lesson_id FROM wp_sync_map WHERE wp_post_id = ?")
-        .get(post.id) as { lesson_id: number } | undefined;
-
-      if (existing) {
-        db.prepare(
-          `UPDATE lessons SET title = ?, summary = ?, video_url = CASE WHEN ? != '' THEN ? ELSE video_url END WHERE id = ?`
-        ).run(title, summary, videoUrl, videoUrl, existing.lesson_id);
-        db.prepare(
-          "UPDATE wp_sync_map SET wp_modified = ?, synced_at = datetime('now') WHERE wp_post_id = ?"
-        ).run(post.modified || "", post.id);
-        updated += 1;
-      } else {
-        const res = db
-          .prepare(
-            `INSERT INTO lessons (unit_id, title, objectives_json, video_url, summary, is_free, duration_minutes)
-             VALUES (?, ?, ?, ?, ?, 1, 15)`
-          )
-          .run(unitId, title, JSON.stringify(objectives), videoUrl, summary);
-        const lessonId = Number(res.lastInsertRowid);
-        db.prepare(
-          "INSERT INTO wp_sync_map (wp_post_id, lesson_id, wp_modified) VALUES (?, ?, ?)"
-        ).run(post.id, lessonId, post.modified || "");
-        imported += 1;
-      }
-    }
+    const { imported, updated, total } = await syncLessonsFromWordPress(
+      db,
+      siteUrl,
+      endpoint,
+      body.unitId || settings.wordpressConfig?.defaultUnitId
+    );
 
     const updatedSettings = {
       ...settings,
@@ -207,7 +103,7 @@ export async function POST(req: Request) {
         enabled: true,
         siteUrl,
         endpoint,
-        defaultUnitId: targetUnitId,
+        defaultUnitId: body.unitId || settings.wordpressConfig?.defaultUnitId || 1,
         lastSyncAt: new Date().toISOString(),
         lastSyncCount: imported + updated,
       },
@@ -220,9 +116,18 @@ export async function POST(req: Request) {
       ok: true,
       imported,
       updated,
-      total: posts.length,
+      total,
     });
   } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.startsWith("WP_HTTP_")) {
+      return NextResponse.json(
+        {
+          error: `تعذر الاتصال بواجهة ووردبريس (رمز ${msg.replace("WP_HTTP_", "")}). تأكد من الرابط وتفعيل REST API.`,
+        },
+        { status: 502 }
+      );
+    }
     console.error("WP sync error:", err);
     return NextResponse.json(
       { error: "حدث خطأ أثناء الاتصال بموقع ووردبريس" },

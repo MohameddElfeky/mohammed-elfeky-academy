@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hashPassword } from "./auth";
+import { syncLessonsFromWordPress } from "./wp-sync";
 import type { AcademyProfileSettings } from "./types";
 
 const DATA_DIR = path.join(process.cwd(), "data");
@@ -31,6 +32,42 @@ export function getDb(): DatabaseSync {
     globalThis.__academyDb
       .prepare("UPDATE courses SET price = 0, is_free = 1")
       .run();
+    // Ensure default WordPress site is persisted in existing DB if still empty
+    try {
+      const row = globalThis.__academyDb
+        .prepare("SELECT value_json FROM site_settings WHERE key = 'profile'")
+        .get() as { value_json: string } | undefined;
+      if (row) {
+        const parsed = JSON.parse(row.value_json);
+        if (!parsed.wordpressConfig?.siteUrl) {
+          parsed.wordpressConfig = {
+            ...DEFAULT_PROFILE_SETTINGS.wordpressConfig,
+            ...(parsed.wordpressConfig || {}),
+            enabled: true,
+            siteUrl: "https://elfekyacademy.wordpress.com",
+          };
+          globalThis.__academyDb
+            .prepare("UPDATE site_settings SET value_json = ? WHERE key = 'profile'")
+            .run(JSON.stringify(parsed));
+        }
+      }
+    } catch {}
+    // Auto-sync lessons in background from configured WordPress site on startup
+    try {
+      const cfgRow = globalThis.__academyDb
+        .prepare("SELECT value_json FROM site_settings WHERE key = 'profile'")
+        .get() as { value_json: string } | undefined;
+      const cfg = cfgRow ? JSON.parse(cfgRow.value_json) : null;
+      if (cfg?.wordpressConfig?.enabled && cfg?.wordpressConfig?.siteUrl) {
+        syncLessonsFromWordPress(
+          globalThis.__academyDb,
+          cfg.wordpressConfig.siteUrl,
+          cfg.wordpressConfig.endpoint || "/wp-json/wp/v2/posts",
+          cfg.wordpressConfig.defaultUnitId || 1
+        ).catch(() => {});
+      }
+    } catch {}
+
     globalThis.__academyDbSeeded = true;
   }
 
@@ -374,8 +411,8 @@ export const DEFAULT_PROFILE_SETTINGS: AcademyProfileSettings = {
     showFaq: true,
   },
   wordpressConfig: {
-    enabled: false,
-    siteUrl: "",
+    enabled: true,
+    siteUrl: "https://elfekyacademy.wordpress.com",
     endpoint: "/wp-json/wp/v2/posts",
     defaultUnitId: 1,
     webhookSecret: "elfeky-wp-sync-2026",
